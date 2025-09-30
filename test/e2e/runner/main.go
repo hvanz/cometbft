@@ -12,16 +12,16 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/cometbft/cometbft/libs/log"
-	e2e "github.com/cometbft/cometbft/test/e2e/pkg"
-	"github.com/cometbft/cometbft/test/e2e/pkg/infra"
-	"github.com/cometbft/cometbft/test/e2e/pkg/infra/digitalocean"
-	"github.com/cometbft/cometbft/test/e2e/pkg/infra/docker"
+	"github.com/cometbft/cometbft/v2/libs/log"
+	e2e "github.com/cometbft/cometbft/v2/test/e2e/pkg"
+	"github.com/cometbft/cometbft/v2/test/e2e/pkg/infra"
+	"github.com/cometbft/cometbft/v2/test/e2e/pkg/infra/digitalocean"
+	"github.com/cometbft/cometbft/v2/test/e2e/pkg/infra/docker"
 )
 
 const randomSeed = 2308084734268
 
-var logger = log.NewTMLogger(log.NewSyncWriter(os.Stdout))
+var logger = log.NewLoggerWithColor(os.Stdout, false)
 
 func main() {
 	NewCLI().Run()
@@ -214,13 +214,23 @@ func NewCLI() *CLI {
 		},
 	})
 
-	cli.root.AddCommand(&cobra.Command{
+	perturbCmd := cobra.Command{
 		Use:   "perturb",
 		Short: "Perturbs the testnet, e.g. by restarting or disconnecting nodes",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Lookup("interval").Changed {
+				if interval, err := cmd.Flags().GetDuration("interval"); err != nil {
+					return err
+				} else if interval >= 0 {
+					cli.testnet.PerturbInterval = interval
+				}
+			}
 			return Perturb(cmd.Context(), cli.testnet, cli.infp)
 		},
-	})
+	}
+	perturbCmd.PersistentFlags().DurationP("interval", "i", e2e.DefaultPerturbInterval,
+		"Time to wait between successive perturbations.")
+	cli.root.AddCommand(&perturbCmd)
 
 	cli.root.AddCommand(&cobra.Command{
 		Use:   "wait",
@@ -239,20 +249,66 @@ func NewCLI() *CLI {
 		},
 	})
 
-	var useInternalIP bool
 	loadCmd := &cobra.Command{
 		Use:   "load",
 		Short: "Generates transaction load until the command is canceled.",
 		RunE: func(cmd *cobra.Command, _ []string) (err error) {
-			useInternalIP, err = cmd.Flags().GetBool("internal-ip")
+			useInternalIP, err := cmd.Flags().GetBool("internal-ip")
 			if err != nil {
 				return err
 			}
+			if loadRate, err := cmd.Flags().GetInt("rate"); err != nil {
+				return err
+			} else if loadRate > 0 {
+				cli.testnet.LoadTxBatchSize = loadRate
+			}
+			if loadSize, err := cmd.Flags().GetInt("size"); err != nil {
+				return err
+			} else if loadSize > 0 {
+				cli.testnet.LoadTxSizeBytes = loadSize
+			}
+			if loadConnections, err := cmd.Flags().GetInt("conn"); err != nil {
+				return err
+			} else if loadConnections > 0 {
+				cli.testnet.LoadTxConnections = loadConnections
+			}
+			if loadTime, err := cmd.Flags().GetInt("time"); err != nil {
+				return err
+			} else if loadTime > 0 {
+				cli.testnet.LoadMaxSeconds = loadTime
+			}
+			if loadTargetNodes, err := cmd.Flags().GetStringSlice("nodes"); err != nil {
+				return err
+			} else if len(loadTargetNodes) > 0 {
+				cli.testnet.LoadTargetNodes = loadTargetNodes
+			}
+			if numNodesPerTx, err := cmd.Flags().GetInt("num-nodes-per-tx"); err != nil {
+				return err
+			} else if numNodesPerTx > 0 {
+				cli.testnet.LoadNumNodesPerTx = numNodesPerTx
+			}
+			if err = cli.testnet.Validate(); err != nil {
+				return err
+			}
+
 			return Load(context.Background(), cli.testnet, useInternalIP)
 		},
 	}
-	loadCmd.PersistentFlags().BoolVar(&useInternalIP, "internal-ip", false,
+	loadCmd.PersistentFlags().IntP("rate", "r", -1,
+		"Number of transactions generate each second on all connections). Overwrites manifest option load_tx_batch_size.")
+	loadCmd.PersistentFlags().IntP("size", "s", -1,
+		"Transaction size in bytes. Overwrites manifest option load_tx_size_bytes.")
+	loadCmd.PersistentFlags().IntP("conn", "c", -1,
+		"Number of connections to open at each target node simultaneously. Overwrites manifest option load_tx_connections.")
+	loadCmd.PersistentFlags().IntP("time", "t", -1,
+		"Maximum duration (in seconds) of the load test. Overwrites manifest option load_max_seconds.")
+	loadCmd.PersistentFlags().StringSliceP("nodes", "n", nil,
+		"Comma-separated list of node names to send load to. Manifest option send_no_load will be ignored.")
+	loadCmd.PersistentFlags().BoolP("internal-ip", "i", false,
 		"Use nodes' internal IP addresses when sending transaction load. For running from inside a DO private network.")
+	loadCmd.PersistentFlags().IntP("num-nodes-per-tx", "", 0,
+		"Number of nodes that will receive the same transactions")
+
 	cli.root.AddCommand(loadCmd)
 
 	cli.root.AddCommand(&cobra.Command{
@@ -350,13 +406,27 @@ func NewCLI() *CLI {
 		},
 	})
 
-	cli.root.AddCommand(&cobra.Command{
+	var splitLogs bool
+	logCmd := &cobra.Command{
 		Use:   "logs",
-		Short: "Shows the testnet logs",
-		RunE: func(_ *cobra.Command, _ []string) error {
+		Short: "Shows the testnet logs. Use `--split` to split logs into separate files",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			splitLogs, _ = cmd.Flags().GetBool("split")
+			if splitLogs {
+				for _, node := range cli.testnet.Nodes {
+					fmt.Println("Log for", node.Name)
+					err := docker.ExecComposeVerbose(context.Background(), cli.testnet.Dir, "logs", node.Name)
+					if err != nil {
+						return err
+					}
+				}
+				return nil
+			}
 			return docker.ExecComposeVerbose(context.Background(), cli.testnet.Dir, "logs")
 		},
-	})
+	}
+	logCmd.PersistentFlags().BoolVar(&splitLogs, "split", false, "outputs separate logs for each container")
+	cli.root.AddCommand(logCmd)
 
 	cli.root.AddCommand(&cobra.Command{
 		Use:   "tail",
@@ -375,7 +445,7 @@ func NewCLI() *CLI {
 	Min Block Interval
 	Max Block Interval
 over a 100 block sampling period.
-		
+
 Does not run any perturbations.
 		`,
 		RunE: func(cmd *cobra.Command, _ []string) error {

@@ -13,8 +13,12 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing/object"
 
-	e2e "github.com/cometbft/cometbft/test/e2e/pkg"
-	"github.com/cometbft/cometbft/version"
+	"github.com/cometbft/cometbft/v2/crypto/bls12381"
+	"github.com/cometbft/cometbft/v2/crypto/ed25519"
+	"github.com/cometbft/cometbft/v2/crypto/secp256k1"
+	"github.com/cometbft/cometbft/v2/crypto/secp256k1eth"
+	e2e "github.com/cometbft/cometbft/v2/test/e2e/pkg"
+	"github.com/cometbft/cometbft/v2/version"
 )
 
 var (
@@ -28,6 +32,7 @@ var (
 			map[string]string{"initial01": "a", "initial02": "b", "initial03": "c"},
 		},
 		"validators": {"genesis", "initchain"},
+		"no_lanes":   {true, false},
 	}
 	nodeVersions = weightedChoice{
 		"": 2,
@@ -64,10 +69,17 @@ var (
 	voteExtensionsUpdateHeight = uniformChoice{int64(-1), int64(0), int64(1)} // -1: genesis, 0: InitChain, 1: (use offset)
 	voteExtensionEnabled       = weightedChoice{true: 3, false: 1}
 	voteExtensionsHeightOffset = uniformChoice{int64(0), int64(10), int64(100)}
-	voteExtensionSize          = uniformChoice{uint(128), uint(512), uint(2048), uint(8192)} // TODO: define the right values depending on experiment results.
-	pbtsUpdateHeight           = uniformChoice{int64(-1), int64(0), int64(1)}                // -1: genesis, 0: InitChain, 1: (use offset)
-	pbtsEnabled                = weightedChoice{true: 3, false: 1}
-	pbtsHeightOffset           = uniformChoice{int64(0), int64(10), int64(100)}
+	// We have explicitly left the division by 2 here to explain why it is needed.
+	// When adding support for Non Replay-Protected Vote Extensions to the e2e,
+	// we double the size of the VE. This message was too big when contacting
+	// remote signers and surpassing also the maximum size of p2p messages.
+	voteExtensionSize = uniformChoice{uint(128), uint(512), uint(2048 / 2), uint(8192 / 2)} // TODO: define the right values depending on experiment results.
+	pbtsUpdateHeight  = uniformChoice{int64(-1), int64(0), int64(1)}                        // -1: genesis, 0: InitChain, 1: (use offset)
+	pbtsEnabled       = weightedChoice{true: 3, false: 1}
+	pbtsHeightOffset  = uniformChoice{int64(0), int64(10), int64(100)}
+	keyType           = uniformChoice{ed25519.KeyType, secp256k1.KeyType, bls12381.KeyType, secp256k1eth.KeyType}
+	// TODO: reinstate this once the oscillation logic is fixed.
+	// constantFlip               = uniformChoice{true, false}.
 )
 
 type generateConfig struct {
@@ -133,8 +145,9 @@ func generateTestnet(r *rand.Rand, opt map[string]any, upgradeVersion string, pr
 		ABCIProtocol:        nodeABCIProtocols.Choose(r).(string),
 		InitialHeight:       int64(opt["initialHeight"].(int)),
 		InitialState:        opt["initialState"].(map[string]string),
-		ValidatorsMap:       &map[string]int64{},
+		Validators:          map[string]int64{},
 		ValidatorUpdatesMap: map[string]map[string]int64{},
+		KeyType:             keyType.Choose(r).(string),
 		Evidence:            evidence.Choose(r).(int),
 		NodesMap:            map[string]*e2e.ManifestNode{},
 		UpgradeVersion:      upgradeVersion,
@@ -166,6 +179,9 @@ func generateTestnet(r *rand.Rand, opt map[string]any, upgradeVersion string, pr
 	}
 
 	manifest.VoteExtensionSize = voteExtensionSize.Choose(r).(uint)
+	// TODO: reinstate this once the oscillation logic is fixed.
+	// manifest.ConstantFlip = constantFlip.Choose(r).(bool)
+	manifest.ConstantFlip = false
 
 	manifest.PbtsUpdateHeight = pbtsUpdateHeight.Choose(r).(int64)
 	if manifest.PbtsUpdateHeight == 1 {
@@ -216,7 +232,7 @@ func generateTestnet(r *rand.Rand, opt map[string]any, upgradeVersion string, pr
 
 		weight := int64(30 + r.Intn(71))
 		if startAt == 0 {
-			(*manifest.ValidatorsMap)[name] = weight
+			manifest.Validators[name] = weight
 		} else {
 			manifest.ValidatorUpdatesMap[strconv.FormatInt(startAt+5, 10)] = map[string]int64{name: weight}
 		}
@@ -230,7 +246,7 @@ func generateTestnet(r *rand.Rand, opt map[string]any, upgradeVersion string, pr
 		startAt := manifest.NodesMap[name].StartAt
 		var weight int64
 		if startAt == 0 {
-			weight = (*manifest.ValidatorsMap)[name]
+			weight = manifest.Validators[name]
 		} else {
 			weight = manifest.ValidatorUpdatesMap[strconv.FormatInt(startAt+5, 10)][name]
 		}
@@ -246,8 +262,8 @@ func generateTestnet(r *rand.Rand, opt map[string]any, upgradeVersion string, pr
 	switch opt["validators"].(string) {
 	case "genesis":
 	case "initchain":
-		manifest.ValidatorUpdatesMap["0"] = *manifest.ValidatorsMap
-		manifest.ValidatorsMap = &map[string]int64{}
+		manifest.ValidatorUpdatesMap["0"] = manifest.Validators
+		manifest.Validators = map[string]int64{}
 	default:
 		return manifest, fmt.Errorf("invalid validators option %q", opt["validators"])
 	}
@@ -314,6 +330,8 @@ func generateTestnet(r *rand.Rand, opt map[string]any, upgradeVersion string, pr
 			r, startAt+(5*int64(i)), lightProviders,
 		)
 	}
+
+	manifest.NoLanes = opt["no_lanes"].(bool)
 
 	return manifest, nil
 }

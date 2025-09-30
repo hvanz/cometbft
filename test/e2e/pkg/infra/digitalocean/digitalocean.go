@@ -9,9 +9,9 @@ import (
 	"strconv"
 	"strings"
 
-	e2e "github.com/cometbft/cometbft/test/e2e/pkg"
-	"github.com/cometbft/cometbft/test/e2e/pkg/exec"
-	"github.com/cometbft/cometbft/test/e2e/pkg/infra"
+	e2e "github.com/cometbft/cometbft/v2/test/e2e/pkg"
+	"github.com/cometbft/cometbft/v2/test/e2e/pkg/exec"
+	"github.com/cometbft/cometbft/v2/test/e2e/pkg/infra"
 )
 
 var _ infra.Provider = (*Provider)(nil)
@@ -21,7 +21,6 @@ type Provider struct {
 	infra.ProviderData
 }
 
-// Noop currently. Setup is performed externally to the e2e test tool.
 func (p *Provider) Setup() error {
 	for _, n := range p.Testnet.Nodes {
 		if n.ClockSkew != 0 {
@@ -115,7 +114,7 @@ const basePlaybook = `- name: e2e custom playbook
 `
 
 func ansibleAddTask(playbook, name, contents string) string {
-	return playbook + "  - name: " + name + "\n" + contents
+	return playbook + "  - name: " + name + "\n" + contents + "\n"
 }
 
 func ansibleAddSystemdTask(playbook string, starting bool) string {
@@ -123,6 +122,7 @@ func ansibleAddSystemdTask(playbook string, starting bool) string {
 	if starting {
 		startStop = "started"
 	}
+	// testappd is the name of the daemon running the node in the ansible scripts in the qa-infra repo.
 	contents := fmt.Sprintf(`    ansible.builtin.systemd:
       name: testappd
       state: %s
