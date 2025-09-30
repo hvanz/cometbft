@@ -2,29 +2,29 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"text/template"
 	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/mitchellh/mapstructure"
 	"github.com/spf13/viper"
 
-	_ "embed"
-
 	"github.com/cometbft/cometbft/config"
 	"github.com/cometbft/cometbft/crypto/ed25519"
 	"github.com/cometbft/cometbft/libs/log"
-	"github.com/cometbft/cometbft/p2p"
+	"github.com/cometbft/cometbft/p2p/nodekey"
 	"github.com/cometbft/cometbft/privval"
 	e2e "github.com/cometbft/cometbft/test/e2e/pkg"
 	"github.com/cometbft/cometbft/test/e2e/pkg/infra"
@@ -46,8 +46,10 @@ const (
 )
 
 // Setup sets up the testnet configuration.
-func Setup(testnet *e2e.Testnet, infp infra.Provider) error {
+func Setup(ctx context.Context, testnet *e2e.Testnet, infp infra.Provider, clean bool) error {
 	logger.Info("setup", "msg", log.NewLazySprintf("Generating testnet files in %#q", testnet.Dir))
+	startTime := time.Now()
+	defer func(t time.Time) { logger.Debug(fmt.Sprintf("Setup time: %s\n", time.Since(t))) }(startTime)
 
 	if err := os.MkdirAll(testnet.Dir, os.ModePerm); err != nil {
 		return err
@@ -102,7 +104,7 @@ func Setup(testnet *e2e.Testnet, infp infra.Provider) error {
 			return err
 		}
 
-		err = (&p2p.NodeKey{PrivKey: node.NodeKey}).SaveAs(filepath.Join(nodeDir, "config", "node_key.json"))
+		err = (&nodekey.NodeKey{PrivKey: node.NodeKey}).SaveAs(filepath.Join(nodeDir, "config", "node_key.json"))
 		if err != nil {
 			return err
 		}
@@ -135,19 +137,19 @@ func Setup(testnet *e2e.Testnet, infp infra.Provider) error {
 	}
 
 	if testnet.Prometheus {
-		if err := WritePrometheusConfig(testnet, PrometheusConfigFile); err != nil {
+		if err := writePrometheusConfig(testnet, PrometheusConfigFile); err != nil {
 			return err
 		}
 		// Make a copy of the Prometheus config file in the testnet directory.
 		// This should be temporary to keep it compatible with the qa-infra
 		// repository.
-		if err := WritePrometheusConfig(testnet, filepath.Join(testnet.Dir, "prometheus.yml")); err != nil {
+		if err := writePrometheusConfig(testnet, filepath.Join(testnet.Dir, "prometheus.yml")); err != nil {
 			return err
 		}
 	}
 
 	//nolint: revive
-	if err := infp.Setup(); err != nil {
+	if err := infp.Setup(ctx, clean); err != nil {
 		return err
 	}
 
@@ -166,6 +168,7 @@ func MakeGenesis(testnet *e2e.Testnet) (types.GenesisDoc, error) {
 	genesis.ConsensusParams.Version.App = 1
 	genesis.ConsensusParams.Evidence.MaxAgeNumBlocks = e2e.EvidenceAgeHeight
 	genesis.ConsensusParams.Evidence.MaxAgeDuration = e2e.EvidenceAgeTime
+	genesis.ConsensusParams.Validator.PubKeyTypes = []string{testnet.KeyType}
 	if testnet.BlockMaxBytes != 0 {
 		genesis.ConsensusParams.Block.MaxBytes = testnet.BlockMaxBytes
 	}
@@ -175,9 +178,13 @@ func MakeGenesis(testnet *e2e.Testnet) (types.GenesisDoc, error) {
 	if testnet.PbtsUpdateHeight == -1 {
 		genesis.ConsensusParams.Feature.PbtsEnableHeight = testnet.PbtsEnableHeight
 	}
-	for validator, power := range testnet.Validators {
+	for valName, power := range testnet.Validators {
+		validator := testnet.LookupNode(valName)
+		if validator == nil {
+			return types.GenesisDoc{}, fmt.Errorf("unknown validator %q for genesis doc", valName)
+		}
 		genesis.Validators = append(genesis.Validators, types.GenesisValidator{
-			Name:    validator.Name,
+			Name:    valName,
 			Address: validator.PrivvalKey.PubKey().Address(),
 			PubKey:  validator.PrivvalKey.PubKey(),
 			Power:   power,
@@ -191,7 +198,7 @@ func MakeGenesis(testnet *e2e.Testnet) (types.GenesisDoc, error) {
 	if len(testnet.InitialState) > 0 {
 		appState, err := json.Marshal(testnet.InitialState)
 		if err != nil {
-			return genesis, err
+			return types.GenesisDoc{}, err
 		}
 		genesis.AppState = appState
 	}
@@ -204,7 +211,7 @@ func MakeGenesis(testnet *e2e.Testnet) (types.GenesisDoc, error) {
 		for _, field := range testnet.Genesis {
 			key, value, err := e2e.ParseKeyValueField("genesis", field)
 			if err != nil {
-				return genesis, err
+				return types.GenesisDoc{}, err
 			}
 			logger.Debug("Applying 'genesis' field", key, value)
 			v.Set(key, value)
@@ -217,11 +224,14 @@ func MakeGenesis(testnet *e2e.Testnet) (types.GenesisDoc, error) {
 			d.ErrorUnused = true
 		})
 		if err != nil {
-			return genesis, fmt.Errorf("failed parsing 'genesis' field: %v", err)
+			return types.GenesisDoc{}, fmt.Errorf("failed parsing 'genesis' field: %v", err)
 		}
 	}
 
-	return genesis, genesis.ValidateAndComplete()
+	if err := genesis.ValidateAndComplete(); err != nil {
+		return types.GenesisDoc{}, err
+	}
+	return genesis, nil
 }
 
 // MakeConfig generates a CometBFT config for a node.
@@ -242,7 +252,6 @@ func MakeConfig(node *e2e.Node) (*config.Config, error) {
 	cfg.P2P.AddrBookStrict = false
 
 	cfg.DBBackend = node.Database
-	cfg.StateSync.DiscoveryTime = 5 * time.Second
 	cfg.BlockSync.Version = node.BlockSyncVersion
 	cfg.Consensus.PeerGossipIntraloopSleepDuration = node.Testnet.PeerGossipIntraloopSleepDuration
 	cfg.Mempool.ExperimentalMaxGossipConnectionsToNonPersistentPeers = int(node.Testnet.ExperimentalMaxGossipConnectionsToNonPersistentPeers)
@@ -266,8 +275,11 @@ func MakeConfig(node *e2e.Node) (*config.Config, error) {
 	case e2e.ProtocolGRPC:
 		cfg.ProxyApp = AppAddressTCP
 		cfg.ABCI = "grpc"
-	case e2e.ProtocolBuiltin, e2e.ProtocolBuiltinConnSync:
-		cfg.ProxyApp = ""
+	case e2e.ProtocolBuiltin:
+		cfg.ProxyApp = "e2e"
+		cfg.ABCI = ""
+	case e2e.ProtocolBuiltinConnSync:
+		cfg.ProxyApp = "e2e_connsync"
 		cfg.ABCI = ""
 	default:
 		return nil, fmt.Errorf("unexpected ABCI protocol setting %q", node.ABCIProtocol)
@@ -315,6 +327,7 @@ func MakeConfig(node *e2e.Node) (*config.Config, error) {
 		if len(cfg.StateSync.RPCServers) < 2 {
 			return nil, errors.New("unable to find 2 suitable state sync RPC servers")
 		}
+		cfg.StateSync.MaxDiscoveryTime = 30 * time.Second
 	}
 
 	cfg.P2P.Seeds = ""
@@ -375,7 +388,8 @@ func MakeConfig(node *e2e.Node) (*config.Config, error) {
 			if err != nil {
 				return nil, err
 			}
-			logger.Debug("Applying 'config' field", "node", node.Name, key, value)
+			// Too verbose on 200 nodes
+			// logger.Debug("Applying 'config' field", "node", node.Name, key, value)
 			v.Set(key, value)
 		}
 		err := v.Unmarshal(cfg, func(d *mapstructure.DecoderConfig) {
@@ -412,6 +426,9 @@ func MakeAppConfig(node *e2e.Node) ([]byte, error) {
 		"abci_requests_logging_enabled": node.Testnet.ABCITestsEnabled,
 		"pbts_enable_height":            node.Testnet.PbtsEnableHeight,
 		"pbts_update_height":            node.Testnet.PbtsUpdateHeight,
+		"no_lanes":                      node.Testnet.Manifest.NoLanes,
+		"lanes":                         node.Testnet.Manifest.Lanes,
+		"constant_flip":                 node.Testnet.ConstantFlip,
 	}
 	switch node.ABCIProtocol {
 	case e2e.ProtocolUNIX:
@@ -447,8 +464,12 @@ func MakeAppConfig(node *e2e.Node) ([]byte, error) {
 		validatorUpdates := map[string]map[string]int64{}
 		for height, validators := range node.Testnet.ValidatorUpdates {
 			updateVals := map[string]int64{}
-			for node, power := range validators {
-				updateVals[base64.StdEncoding.EncodeToString(node.PrivvalKey.PubKey().Bytes())] = power
+			for valName, power := range validators {
+				validator := node.Testnet.LookupNode(valName)
+				if validator == nil {
+					return nil, fmt.Errorf("unknown validator %q for validator updates in testnet, height %d", valName, height)
+				}
+				updateVals[base64.StdEncoding.EncodeToString(validator.PrivvalKey.PubKey().Bytes())] = power
 			}
 			validatorUpdates[strconv.FormatInt(height, 10)] = updateVals
 		}
@@ -461,26 +482,6 @@ func MakeAppConfig(node *e2e.Node) ([]byte, error) {
 		return nil, fmt.Errorf("failed to generate app config: %w", err)
 	}
 	return buf.Bytes(), nil
-}
-
-//go:embed templates/prometheus-yml.tmpl
-var prometheusYamlTemplate string
-
-func WritePrometheusConfig(testnet *e2e.Testnet, path string) error {
-	tmpl, err := template.New("prometheus-yaml").Parse(prometheusYamlTemplate)
-	if err != nil {
-		return err
-	}
-	var buf bytes.Buffer
-	err = tmpl.Execute(&buf, testnet)
-	if err != nil {
-		return err
-	}
-	err = os.WriteFile(path, buf.Bytes(), 0o644) //nolint:gosec
-	if err != nil {
-		return err
-	}
-	return nil
 }
 
 // UpdateConfigStateSync updates the state sync config for a node.
@@ -496,4 +497,106 @@ func UpdateConfigStateSync(node *e2e.Node, height int64, hash []byte) error {
 	bz = regexp.MustCompile(`(?m)^trust_height =.*`).ReplaceAll(bz, []byte(fmt.Sprintf(`trust_height = %v`, height)))
 	bz = regexp.MustCompile(`(?m)^trust_hash =.*`).ReplaceAll(bz, []byte(fmt.Sprintf(`trust_hash = "%X"`, hash)))
 	return os.WriteFile(cfgPath, bz, 0o644) //nolint:gosec
+}
+
+// tcCommands generates a list of tc (traffic control) commands to emulate
+// latency from the node to all other nodes.
+func tcCommands(node *e2e.Node, infp infra.Provider) ([]string, error) {
+	allZones, zoneMatrix, err := e2e.LoadZoneLatenciesMatrix()
+	if err != nil {
+		return nil, err
+	}
+	nodeZoneIndex := slices.Index(allZones, node.Zone)
+
+	tcCmds := []string{
+		"#!/bin/sh",
+		"set -e",
+
+		// Delete any existing qdisc on the root of the eth0 interface.
+		"tc qdisc del dev eth0 root 2> /dev/null || true",
+
+		// Add a new root qdisc of type HTB with a default class of 10.
+		"tc qdisc add dev eth0 root handle 1: htb default 10",
+
+		// Add a root class with identifier 1:1 and a rate limit of 1 gigabit per second.
+		"tc class add dev eth0 parent 1: classid 1:1 htb rate 1gbit",
+
+		// Add a default class under the root class with identifier 1:10 and a rate limit of 1 gigabit per second.
+		"tc class add dev eth0 parent 1:1 classid 1:10 htb rate 1gbit",
+
+		// Add an SFQ qdisc to the default class with handle 10: to manage traffic with fairness.
+		"tc qdisc add dev eth0 parent 1:10 handle 10: sfq perturb 10",
+	}
+
+	// handle must be unique for each rule; start from one higher than last handle used above (10).
+	handle := 11
+	for _, targetZone := range allZones {
+		// Get latency from node's zone to target zone (note that the matrix is symmetric).
+		latency := zoneMatrix[targetZone][nodeZoneIndex]
+		if latency <= 0 {
+			continue
+		}
+
+		// Assign latency +/- 0.05% to handle.
+		delta := latency / 20
+		if delta == 0 {
+			// Zero is not allowed in normal distribution.
+			delta = 1
+		}
+
+		// Add a class with the calculated handle, under the root class, with the specified rate.
+		tcCmds = append(tcCmds, fmt.Sprintf("tc class add dev eth0 parent 1:1 classid 1:%d htb rate 1gbit", handle))
+
+		// Add a netem qdisc to simulate the specified delay with normal distribution.
+		tcCmds = append(tcCmds, fmt.Sprintf("tc qdisc add dev eth0 parent 1:%d handle %d: netem delay %dms %dms distribution normal", handle, handle, latency, delta))
+
+		// Set emulated latency to nodes in the target zone.
+		for _, otherNode := range node.Testnet.Nodes {
+			if otherNode.Zone == targetZone || node.Name == otherNode.Name {
+				continue
+			}
+			otherNodeIP := infp.NodeIP(otherNode)
+			// Assign latency handle to target node.
+			tcCmds = append(tcCmds, fmt.Sprintf("tc filter add dev eth0 protocol ip parent 1: prio 1 u32 match ip dst %s/32 flowid 1:%d", otherNodeIP, handle))
+		}
+
+		handle++
+	}
+
+	// Display tc configuration for debugging.
+	tcCmds = append(tcCmds, []string{
+		fmt.Sprintf("echo Traffic Control configuration on %s:", node.Name),
+		"tc qdisc show",
+		"tc class show dev eth0",
+		// "tc filter show dev eth0", // too verbose
+	}...)
+
+	return tcCmds, nil
+}
+
+func writePrometheusConfig(testnet *e2e.Testnet, path string) error {
+	tmpl, err := template.New("prometheus-yaml").Parse(`
+global:
+  scrape_interval: 1s
+
+scrape_configs:
+{{- range .Nodes }}
+  - job_name: '{{ .Name }}'
+    static_configs:
+      - targets: ['{{ if .ExternalIP }}{{ .ExternalIP }}:26660{{ else }}localhost:{{ .PrometheusProxyPort }},'host.docker.internal:{{ .PrometheusProxyPort }}{{ end }}']
+{{end}}	
+`)
+	if err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	err = tmpl.Execute(&buf, testnet)
+	if err != nil {
+		return err
+	}
+	err = os.WriteFile(path, buf.Bytes(), 0o644) //nolint:gosec
+	if err != nil {
+		return err
+	}
+	return nil
 }

@@ -115,12 +115,7 @@ func (s *SnapshotStore) Prune(n int) error {
 	i := 0
 	for ; i < len(s.metadata)-n; i++ {
 		h := s.metadata[i].Height
-		filePath := filepath.Join(s.dir, fmt.Sprintf("%v.json", h))
-		if err := os.Remove(filePath); err != nil {
-			// Trying to prune a non-existent snapshot?
-			if os.IsNotExist(err) {
-				continue
-			}
+		if err := os.Remove(filepath.Join(s.dir, fmt.Sprintf("%v.json", h))); err != nil {
 			return err
 		}
 	}
